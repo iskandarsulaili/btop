@@ -24,6 +24,7 @@
 * [News](#news)
 * [Documents](#documents)
 * [Description](#description)
+* [Fork differences](#fork-differences)
 * [Features](#features)
 * [Themes](#themes)
 * [Support and funding](#support-and-funding)
@@ -210,6 +211,16 @@ And will need some help in the form of code contributions to get complete suppor
 Resource monitor that shows usage and stats for processor, memory, disks, network and processes.
 
 C++ version and continuation of [bashtop](https://github.com/aristocratos/bashtop) and [bpytop](https://github.com/aristocratos/bpytop).
+
+## Fork differences
+
+This fork ([iskandarsulaili/btop](https://github.com/iskandarsulaili/btop)) tracks upstream and adds server-oriented monitoring that upstream does not have. All additions auto-hide when their data source is unavailable, so on machines without them the UI is identical to upstream.
+
+* **CPU fan indicator**, shows ` [~NN%]` after the CPU temperature in the CPU box. Reads `/sys/class/hwmon/hwmon*/fan*_input` first and falls back to `ipmitool sdr type Fan` (averaged across all fans) on servers with a BMC but no hwmon fan nodes. The percentage is estimated from a fixed RPM scale (2400-16800 RPM → 0-100%). Requires `check_temp = true`. For non-root IPMI access, `/dev/ipmi0` must be readable/writable by the user (udev rule: `SUBSYSTEM=="ipmi", KERNEL=="ipmi0", GROUP="<user>", MODE="0660"`, ipmitool writes to the device, so `0440` is not enough).
+* **Whole-system power draw**, shows ` [NNNW]` (total watts) after the fan indicator, read from the BMC with `ipmitool dcmi power reading` (iDRAC DCMI). This is the total the PSU supplies (CPUs + RAM + GPUs + drives + fans), not the CPU package power that upstream's `show_cpu_watts` reads from RAPL/hwmon. DCMI is used instead of the SDR repository on purpose: ~0.06 s per call versus ~1.4 s for `sdr type Fan`, so it stays cheap enough to poll every update. Hidden when IPMI is unavailable.
+* **Per-interface internet indicator**, the network box title shows the interface IP followed by a green `●` when that interface can reach the internet (ping to 8.8.8.8 bound to the interface), or a red `○` when it cannot. Useful on multi-homed servers where one interface is up but has no upstream route.
+* **GPU usage tracking**, with a dynamic build (`GPU_SUPPORT=true`, the default on Linux/x86_64), the CPU box shows per-GPU utilization/memory/temperature/power rows, and the process list gains `Gpu%-0`, `Gpu%-1`, … columns sourced from `nvidia-smi pmon -c 1` (per-process GPU utilization; `-` means that process uses no GPU). Note that `STATIC=true` builds cannot load the dynamic GPU driver libraries, so GPU data never appears in static builds regardless of hardware.
+* **CPU header layout fix**, the CPU box header (usage meter, temperature, fan %, system watts, CPU watts) reserves width for every indicator it can render and recomputes that reservation every frame, so indicators appearing or disappearing (IPMI/RAPL coming and going) can never push the header past the box border. Upstream had no fan/system-watt indicators, so this reservation logic is fork-specific.
 
 ## Features
 

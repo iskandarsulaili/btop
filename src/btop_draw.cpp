@@ -558,6 +558,8 @@ namespace Cpu {
 	vector<Draw::Graph> graphs_upper;
 	vector<Draw::Graph> graphs_lower;
 	Draw::Meter cpu_meter;
+	//* Sentinel no real meter width can reach; forces the first Meter build.
+	int last_cpu_meter_width = -999999;
 	vector<Draw::Meter> gpu_meters;
 	vector<Draw::Graph> core_graphs;
 	vector<Draw::Graph> temp_graphs;
@@ -611,6 +613,27 @@ namespace Cpu {
 		if (safeVal(cpu.cpu_percent, "total"s).empty()
 			or safeVal(cpu.core_percent, 0).empty()
 			or (show_temps and safeVal(cpu.temp, 0).empty())) return "";
+
+		//* CPU meter width. The header carries indicators that appear and
+		//* disappear between redraws (fan % and system watts follow IPMI
+		//* availability, CPU watts follow RAPL), so the width is recomputed
+		//* every frame and the Meter is only rebuilt when it changes - a stale
+		//* width overruns the box the moment an indicator comes back.
+		//* Reservations match the widest rendered form of each block:
+		//*   fan:  " [~NN%]" -> 8 chars (3-digit percent), reserve 9
+		//*   sysW: " [NNNW]" -> 9 chars (5-digit watts),  reserve 9
+		//*   cpuW: " NNNNW"  -> 6 chars,                 reserve 6
+		int cpu_meter_width = b_width - (show_temps ? 23 - (b_column_size <= 1 and b_columns == 1 ? 6 : 0) : 11);
+		if (show_fan)
+			cpu_meter_width -= 9;
+		if (show_watt)
+			cpu_meter_width -= 9;
+		if (show_watts)
+			cpu_meter_width -= 6;
+		if (cpu_meter_width != last_cpu_meter_width) {
+			cpu_meter = Draw::Meter{cpu_meter_width, "cpu"};
+			last_cpu_meter_width = cpu_meter_width;
+		}
 
 		string out;
 		out.reserve(width * height);
@@ -731,16 +754,6 @@ namespace Cpu {
 				}
 			}
 			#endif
-
-			int cpu_meter_width = b_width - (show_temps ? 23 - (b_column_size <= 1 and b_columns == 1 ? 6 : 0) : 11);
-			if (show_fan) {
-				cpu_meter_width -= 9;
-			}
-			if (show_watts) {
-				cpu_meter_width -= 6;
-			}
-
-			cpu_meter = Draw::Meter{cpu_meter_width, "cpu"};
 
 			if (mid_line) {
 				out += Mv::to(y + graph_up_height + 1, x) + Fx::ub + Theme::c("cpu_box") + Symbols::div_left + Theme::c("div_line")
