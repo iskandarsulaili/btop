@@ -17,16 +17,20 @@ tab-size = 4
 */
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -165,10 +169,20 @@ namespace Cpu {
 		int64_t crit{};
 	};
 
+	struct FanSensor {
+		fs::path path;
+		string name;
+	};
+
+	static auto read_ipmi_fan_rpm() -> long long;
+	static auto estimate_fan_percent(long long rpm) -> int;
+	static auto read_ipmi_system_watt() -> int;
+
 	std::unordered_map<string, Sensor> found_sensors;
 	string cpu_sensor;
 	vector<string> core_sensors;
 	std::unordered_map<int, int> core_mapping;
+	std::optional<FanSensor> cpu_fan_sensor;
 }
 
 #if defined(GPU_SUPPORT)
@@ -489,6 +503,170 @@ namespace Cpu {
 		return name;
 	}
 
+	static auto find_fan_candidates() -> vector<FanSensor> {
+		vector<FanSensor> candidates;
+		vector<fs::path> scanned_paths;
+
+		if (not fs::exists(fs::path("/sys/class/hwmon")) or access("/sys/class/hwmon", R_OK) == -1) {
+			return candidates;
+		}
+
+		for (const auto& dir : fs::directory_iterator(fs::path("/sys/class/hwmon"))) {
+			try {
+				const auto add_unique_path = [&](const fs::path& path) {
+					if (not fs::exists(path) or v_contains(scanned_paths, path)) return;
+					for (const auto& file : fs::directory_iterator(path)) {
+						const auto filename = file.path().filename().string();
+						if (filename.starts_with("fan") and filename.ends_with("_input")) {
+							scanned_paths.push_back(path);
+							return;
+						}
+					}
+				};
+
+				const auto hwmon_path = fs::canonical(dir.path());
+				add_unique_path(hwmon_path);
+				if (fs::exists(hwmon_path / "device") and fs::is_directory(hwmon_path / "device")) {
+					add_unique_path(hwmon_path / "device");
+				}
+			}
+			catch (...) {}
+		}
+
+		for (const auto& path : scanned_paths) {
+			const string pname = readfile(path / "name", path.filename());
+			for (const auto& file : fs::directory_iterator(path)) {
+				const auto filename = file.path().filename().string();
+				if (not filename.starts_with("fan") or not filename.ends_with("_input")) continue;
+
+				const auto file_id = atoi(filename.c_str() + 3);
+				auto basepath = file.path().string();
+				basepath.erase(basepath.find("input"), string("input").length());
+				const string label = readfile(fs::path(basepath + "label"), "fan" + to_string(file_id));
+				candidates.push_back(FanSensor { fs::path(basepath + "input"), pname + "/" + label });
+			}
+		}
+
+		return candidates;
+	}
+
+	static auto find_cpu_fan() -> std::optional<FanSensor> {
+		const auto candidates = find_fan_candidates();
+		if (candidates.empty()) return std::nullopt;
+		if (candidates.size() == 1) return candidates.front();
+
+		const auto cpu_temp_path = found_sensors.contains(cpu_sensor) ? found_sensors.at(cpu_sensor).path.parent_path() : fs::path {};
+		int best_score = std::numeric_limits<int>::min();
+		std::optional<FanSensor> best_candidate;
+
+		for (const auto& candidate : candidates) {
+			const auto lower_name = str_to_lower(candidate.name);
+			int score = 0;
+			if (not cpu_temp_path.empty() and candidate.path.parent_path() == cpu_temp_path) score += 100;
+			if (lower_name.contains("cpu") or lower_name.contains("proc") or lower_name.contains("processor")) score += 80;
+			if (lower_name.contains("pump")) score -= 100;
+			if (lower_name.ends_with("/fan1")) score += 5;
+			if (score > best_score) {
+				best_score = score;
+				best_candidate = candidate;
+			}
+		}
+
+		if (best_score <= 0) return std::nullopt;
+		return best_candidate;
+	}
+
+	static auto read_ipmi_fan_rpm() -> long long {
+		static long long last_read = 0;
+		static long long cached_rpm = -1;
+		const auto now = get_monotonicTimeUSec();
+		const auto poll_interval_us = static_cast<long long>(Config::getI("update_ms")) * 1000LL;
+		if (cached_rpm >= 0 and now - last_read < poll_interval_us) return cached_rpm;
+		last_read = now;
+
+		auto pipe = std::unique_ptr<FILE, decltype(&pclose)>(popen("/usr/bin/ipmitool sdr type Fan 2>/dev/null", "r"), pclose);
+		if (not pipe) return cached_rpm = -1;
+
+		std::array<char, 512> buffer {};
+		long long rpm_sum = 0;
+		int rpm_count = 0;
+		while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
+			string line { buffer.data() };
+			const auto lower_line = str_to_lower(line);
+			if (not lower_line.starts_with("fan") or not lower_line.contains("rpm")) continue;
+
+			const auto last_separator = line.rfind('|');
+			if (last_separator == string::npos) continue;
+			const auto reading = trim(line.substr(last_separator + 1));
+			const auto digits_end = reading.find_first_not_of("0123456789");
+			if (digits_end == 0) continue;
+
+			const auto rpm = stoll(string { reading.substr(0, digits_end) });
+			if (rpm <= 0) continue;
+			rpm_sum += rpm;
+			rpm_count++;
+		}
+
+		if (rpm_count == 0) return cached_rpm = -1;
+		return cached_rpm = rpm_sum / rpm_count;
+	}
+
+	static auto estimate_fan_percent(long long rpm) -> int {
+		if (rpm < 0) return -1;
+		constexpr long long fan_min_rpm = 2400;
+		constexpr long long fan_max_rpm = 16800;
+		const auto clamped_rpm = std::clamp(rpm, fan_min_rpm, fan_max_rpm);
+		return static_cast<int>(std::llround((clamped_rpm - fan_min_rpm) * 100.0 / (fan_max_rpm - fan_min_rpm)));
+	}
+
+	//* Whole-system power draw in watts, straight from the BMC (iDRAC DCMI).
+	//* This is the total the PSU actually has to supply (CPUs + RAM + GPUs +
+	//* drives + fans) and is the number that matters on a server whose power
+	//* budget is the limiting factor -- it is not the CPU package watts that
+	//* "show_cpu_watts" reads from RAPL/hwmon.
+	//*
+	//* DCMI is used instead of the SDR repository on purpose: on a PowerEdge the
+	//* per-call cost is ~0.06s for "dcmi power reading" versus ~1.4s for
+	//* "sdr type Fan" and ~7s for a full "sdr" dump, so this stays cheap enough
+	//* to poll every update. Returns -1 when IPMI is unavailable, which keeps
+	//* the indicator hidden on machines without a BMC.
+	static auto read_ipmi_system_watt() -> int {
+		static long long last_read = 0;
+		static int cached_watt = -1;
+		const auto now = get_monotonicTimeUSec();
+		const auto poll_interval_us = static_cast<long long>(Config::getI("update_ms")) * 1000LL;
+		// Throttle failures as well as successes so a box without IPMI does not
+		// fork a doomed ipmitool on every refresh.
+		if (last_read != 0 and now - last_read < poll_interval_us) return cached_watt;
+		last_read = now;
+
+		auto pipe = std::unique_ptr<FILE, decltype(&pclose)>(popen("/usr/bin/ipmitool dcmi power reading 2>/dev/null", "r"), pclose);
+		if (not pipe) return cached_watt = -1;
+
+		std::array<char, 256> buffer {};
+		cached_watt = -1;
+		while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
+			const string line { buffer.data() };
+			if (not str_to_lower(line).contains("instantaneous power reading")) continue;
+
+			const auto colon = line.find(':');
+			if (colon == string::npos) continue;
+			const auto reading = trim(line.substr(colon + 1));
+			const auto digits_end = reading.find_first_not_of("0123456789");
+			if (digits_end == 0) continue;
+
+			try {
+				const auto watt = std::stoll(string { reading.substr(0, digits_end) });
+				if (watt > 0 and watt < 100000) cached_watt = static_cast<int>(watt);
+			}
+			catch (const std::exception&) {
+				cached_watt = -1;
+			}
+			break;
+		}
+		return cached_watt;
+	}
+
 	bool get_sensors() {
 		bool got_cpu = false, got_coretemp = false;
 		vector<fs::path> search_paths;
@@ -618,6 +796,11 @@ namespace Cpu {
 			}
 		}
 
+		cpu_fan_sensor = find_cpu_fan();
+		current_cpu.fan_rpm = -1;
+		current_cpu.fan_percent = -1;
+		current_cpu.system_watt = -1;
+
 		return not found_sensors.empty();
 	}
 
@@ -630,6 +813,15 @@ namespace Cpu {
 		current_cpu.temp.at(0).push_back(found_sensors.at(cpu_sensor).temp);
 		current_cpu.temp_max = found_sensors.at(cpu_sensor).crit;
 		if (current_cpu.temp.at(0).size() > 20) current_cpu.temp.at(0).pop_front();
+
+		if (cpu_fan_sensor.has_value()) {
+			current_cpu.fan_rpm = stoll(readfile(cpu_fan_sensor->path, "-1"));
+		}
+		else {
+			current_cpu.fan_rpm = read_ipmi_fan_rpm();
+		}
+		current_cpu.fan_percent = estimate_fan_percent(current_cpu.fan_rpm);
+		current_cpu.system_watt = read_ipmi_system_watt();
 
 		if (Config::getB("show_coretemp") and not cpu_temp_only) {
 			for (vector<string_view> done; const auto& sensor : core_sensors) {
@@ -1080,25 +1272,33 @@ namespace Cpu {
         auto stream = std::ifstream { "/sys/fs/cgroup/cpuset.cpus.effective" };
         auto buf = std::string { std::istreambuf_iterator<char> { stream }, {} };
 
+        std::vector<std::int32_t> active_cpus;
+
         if (buf.empty()) {
-            return std::views::iota(0, Shared::coreCount) | std::ranges::to<std::vector<std::int32_t>>();
+            active_cpus.reserve(Shared::coreCount);
+            for (std::int32_t i = 0; i < Shared::coreCount; ++i) {
+                active_cpus.push_back(i);
+            }
+            return active_cpus;
         }
 
-        return buf | std::views::split(',') | std::views::transform([](auto&& range) -> auto {
-                   auto view = std::string_view { range };
-                   auto dash = view.find('-');
+        for (auto&& range : buf | std::views::split(',')) {
+            auto view = std::string_view { range };
+            auto dash = view.find('-');
 
-                   if (dash == std::string_view::npos) {
-                       // Single CPU, return iota of single element
-                       auto value = to_int(view);
-                       return std::views::iota(value, value + 1);
-                   }
+            if (dash == std::string_view::npos) {
+                active_cpus.push_back(to_int(view));
+                continue;
+            }
 
-                   auto start = to_int(view.substr(0, dash));
-                   auto end = to_int(view.substr(dash + 1));
-                   return std::views::iota(start, end + 1);
-               }) |
-               std::views::join | std::ranges::to<std::vector<std::int32_t>>();
+            auto start = to_int(view.substr(0, dash));
+            auto end = to_int(view.substr(dash + 1));
+            for (auto value = start; value <= end; ++value) {
+                active_cpus.push_back(value);
+            }
+        }
+
+        return active_cpus;
     }
 
 	auto collect(bool no_update) -> cpu_info& {
@@ -2549,6 +2749,19 @@ namespace Mem {
 									devname.resize(devname.size() - 1);
 									c++;
 								}
+								//? /dev/root is not always a symlink to the actual block device.
+								if (disks.at(mountpoint).stat.empty() && dev == "/dev/root") {
+									ifstream mountinfo(Shared::procPath / "self/mountinfo");
+									string mount_id, parent_id, device_id, root, mounted_at;
+									while (mountinfo >> mount_id >> parent_id >> device_id >> root >> mounted_at) {
+										mountinfo.ignore(SSmax, '\n');
+										if (convert_ascii_escapes(mounted_at) != mountpoint) continue;
+										const auto stat = fmt::format("/sys/dev/block/{}/stat", device_id);
+										if (fs::exists(stat, ec) and access(stat.c_str(), R_OK) == 0)
+											disks.at(mountpoint).stat = stat;
+										break;
+									}
+								}
 							}
 
 							//? If zfs_hide_datasets option was switched, refresh stat filepath
@@ -2648,6 +2861,9 @@ namespace Mem {
 					#else
 						if (not is_in(name, "/", "swap")) mem.disks_order.push_back(name);
 					#endif
+
+				//? Apply user-defined disk order from the "disks_order" config option
+				apply_disks_order(mem);
 
 				//? Get disks IO
 				int64_t sectors_read, sectors_write, io_ticks, io_ticks_temp;
@@ -2888,6 +3104,12 @@ namespace Net {
 	bool rescale{true};
 	uint64_t timestamp{};
 
+	static auto interface_has_internet(const string& iface) -> bool {
+		if (iface.empty()) return false;
+		const string command = "/bin/ping -I " + iface + " -n -c1 -W1 8.8.8.8 >/dev/null 2>&1";
+		return std::system(command.c_str()) == 0;
+	}
+
 	auto collect(bool no_update) -> net_info& {
 		if (Runner::stopping) return empty_net;
 		auto& net = current_net;
@@ -3051,6 +3273,10 @@ namespace Net {
 			}
 		}
 
+		if (!selected_iface.empty()) {
+			net[selected_iface].internet_connected = interface_has_internet(selected_iface);
+		}
+
 		//? Calculate max scale for graphs if needed
 		if (net_auto) {
 			bool sync = false;
@@ -3103,6 +3329,40 @@ namespace Proc {
 	constexpr size_t KTHREADD = 2;
 	static std::unordered_set<size_t> kernels_procs = {KTHREADD};
 	static std::unordered_set<size_t> dead_procs;
+
+#if defined(GPU_SUPPORT)
+	static auto collect_proc_gpu_usage() -> std::unordered_map<size_t, vector<long long>> {
+		std::unordered_map<size_t, vector<long long>> usage_by_pid;
+		if (Gpu::count <= 0 or not fs::exists("/usr/bin/nvidia-smi")) return usage_by_pid;
+
+		auto pipe = std::unique_ptr<FILE, decltype(&pclose)>(popen("/usr/bin/nvidia-smi pmon -c 1 2>/dev/null", "r"), pclose);
+		if (not pipe) return usage_by_pid;
+
+		std::array<char, 512> buffer {};
+		while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe.get()) != nullptr) {
+			string line {buffer.data()};
+			if (line.empty() or line.front() == '#') continue;
+
+			std::istringstream iss(line);
+			int gpu_index = -1;
+			string pid_str, type, sm_str, mem_str, enc_str, dec_str;
+			if (not (iss >> gpu_index >> pid_str >> type >> sm_str >> mem_str >> enc_str >> dec_str)) continue;
+			if (gpu_index < 0 or gpu_index >= Gpu::count or pid_str == "-" or sm_str == "-") continue;
+
+			size_t pid = 0;
+			int sm = -1;
+			auto [pid_ptr, pid_ec] = std::from_chars(pid_str.data(), pid_str.data() + pid_str.size(), pid);
+			auto [sm_ptr, sm_ec] = std::from_chars(sm_str.data(), sm_str.data() + sm_str.size(), sm);
+			if (pid_ec != std::errc{} or sm_ec != std::errc{}) continue;
+
+			auto& usage = usage_by_pid[pid];
+			if (cmp_less(usage.size(), static_cast<size_t>(Gpu::count))) usage.resize(Gpu::count, -1);
+			usage.at(gpu_index) = clamp(sm, 0, 100);
+		}
+
+		return usage_by_pid;
+	}
+#endif
 
 	//* Get detailed info for selected process
 	static void _collect_details(const size_t pid, const uint64_t uptime, vector<proc_info>& procs) {
@@ -3256,6 +3516,10 @@ namespace Proc {
 
 			auto totalMem = Mem::get_totalMem();
 			int totalMem_len = to_string(totalMem >> 10).size();
+#if defined(GPU_SUPPORT)
+			const bool has_proc_gpu_support = Gpu::count > 0 and fs::exists("/usr/bin/nvidia-smi");
+			auto proc_gpu_usage = has_proc_gpu_support ? collect_proc_gpu_usage() : std::unordered_map<size_t, vector<long long>> {};
+#endif
 
 			//? Update uid_user map if /etc/passwd changed since last run
 			if (not Shared::passwd_path.empty() and fs::last_write_time(Shared::passwd_path) != passwd_time) {
@@ -3323,6 +3587,19 @@ namespace Proc {
 				else if (dead_procs.contains(pid)) continue;
 
 				auto& new_proc = *find_old;
+#if defined(GPU_SUPPORT)
+				if (has_proc_gpu_support) {
+					new_proc.gpu_percent.assign(Gpu::count, -1);
+					if (auto gpu_it = proc_gpu_usage.find(pid); gpu_it != proc_gpu_usage.end()) {
+						for (size_t gpu_index = 0; gpu_index < min(new_proc.gpu_percent.size(), gpu_it->second.size()); ++gpu_index) {
+							new_proc.gpu_percent[gpu_index] = gpu_it->second[gpu_index];
+						}
+					}
+				}
+				else {
+					new_proc.gpu_percent.clear();
+				}
+#endif
 
 				//? Get program name, command and username
 				if (no_cache) {

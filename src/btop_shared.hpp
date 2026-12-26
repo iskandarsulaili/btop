@@ -232,6 +232,9 @@ namespace Cpu {
 		vector<deque<long long>> core_percent;
 		vector<deque<long long>> temp;
 		long long temp_max = 0;
+		long long fan_rpm = -1;
+		int fan_percent = -1;
+		int system_watt = -1;
 		array<double, 3> load_avg;
 		float usage_watts = 0;
 		std::optional<std::vector<std::int32_t>> active_cpus;
@@ -304,6 +307,9 @@ namespace Mem {
 	//* Collect mem & disks stats
 	auto collect(bool no_update = false) -> mem_info&;
 
+	//* Reorder mem.disks_order to match the "disks_order" config option (no-op if the option is empty)
+	void apply_disks_order(mem_info& mem);
+
 	//* Draw contents of mem box using <mem> as source
 	string draw(const mem_info& mem, bool force_redraw = false, bool data_same = false);
 
@@ -333,6 +339,7 @@ namespace Net {
 		string ipv4{};      // defaults to ""
 		string ipv6{};      // defaults to ""
 		bool connected{};
+		bool internet_connected{};
 	};
 
 	class IfAddrsPtr {
@@ -390,6 +397,9 @@ namespace Proc {
 		uint64_t mem{};
 		double cpu_p{};         // defaults to = 0.0
 		double cpu_c{};         // defaults to = 0.0
+#if defined(GPU_SUPPORT)
+		vector<long long> gpu_percent{};
+#endif
 		char state = '0';
 		int64_t p_nice{};
 		uint64_t ppid{};
